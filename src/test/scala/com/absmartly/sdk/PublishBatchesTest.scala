@@ -8,7 +8,7 @@ import org.scalatest.funsuite.AnyFunSuite
 
 import java.net.InetSocketAddress
 import java.nio.charset.StandardCharsets.UTF_8
-import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.{CopyOnWriteArrayList, CountDownLatch, TimeUnit}
 import scala.concurrent.Await
 import scala.concurrent.ExecutionContext.Implicits.global
 import scala.concurrent.duration._
@@ -103,6 +103,61 @@ class PublishBatchesTest extends AnyFunSuite with BeforeAndAfterEach {
     assert(context.pending() == 1)
     publish()
     assert(requests.toList == List(List("bad", "ok"), List("bad"), List("ok"), List("bad")))
+  }
+
+  test("reports only accepted batches even when the flush fails") {
+    val delivered = new CopyOnWriteArrayList[List[String]]().asScala
+    val logger = new EventLogger {
+      def logEvent(eventType: String, data: Json): Unit = {
+        if (eventType == "publish") {
+          delivered += data.hcursor.get[List[Json]]("goals").toOption.get.map(_.hcursor.get[String]("name").toOption.get)
+        }
+      }
+    }
+    val configured = new SDK(SDKConfig(sdk.getConfig.endpoint, "test", "app", "test", eventLogger = logger))
+    try {
+      context = configured.createContextWith(Map("user" -> "1", "session" -> "2"), ContextData(Nil))
+      (1 to 4501).foreach(i => context.track(s"goal-$i"))
+      publish()
+      assert(delivered.map(_.size).toList == List(4500, 1))
+      assert(delivered.toList == requests.toList)
+      respond = _ => if (requests.last.contains("bad")) 413 else 200
+      context.track("bad")
+      context.track("ok")
+      intercept[ServerException](publish())
+      assert(delivered.drop(2).toList == List(List("ok")))
+    } finally configured.close()
+  }
+
+  test("overlapping rejected flushes retain both events") {
+    val started = new CountDownLatch(1)
+    respond = _ => if (started.await(10, TimeUnit.SECONDS)) 413 else 500
+    context.track("a")
+    val first = context.publish()
+    context.track("b")
+    val second = context.publish()
+    started.countDown()
+    List(first, second).foreach(f => assert(intercept[ServerException](Await.result(f, 20.seconds)).statusCode == 413))
+    assert(context.pending() == 2)
+    respond = _ => 200
+    publish()
+    assert(requests.last.sorted == List("a", "b"))
+    assert(context.pending() == 0)
+  }
+
+  test("rotates rejected goals behind unattempted retries") {
+    respond = _ => if (requests.last.forall(_.startsWith("ok"))) 200 else 413
+    List("bad1", "ok1", "bad2", "ok2", "recovering").foreach(name => context.track(name))
+    intercept[ServerException](publish())
+    assert(context.pending() == 3)
+    respond = _ => if (requests.last.exists(_.startsWith("bad"))) 413 else 200
+    intercept[ServerException](publish())
+    assert(context.pending() == 3)
+    intercept[ServerException](publish())
+    assert(context.pending() == 2)
+    respond = _ => 200
+    publish()
+    assert(requests.last.sorted == List("bad1", "bad2"))
   }
 
   test("stops after two consecutive remote singleton rejections") {
