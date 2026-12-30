@@ -36,6 +36,9 @@ The first version published to Maven Central (0.2.0 was never published).
 
 ### Changed
 
+- The default publisher splits large queues into sequential requests. Each
+  accepted batch emits a `publish` event. Retries keep only unconfirmed events
+  and let new events pass previously rejected ones.
 - `X-Agent` is now `absmartly-scala-sdk/<version>` (was `absmartly-scala-sdk`),
   with the version taken from the build.
 - The version is derived from git tags (sbt-dynver) instead of `build.sbt`.

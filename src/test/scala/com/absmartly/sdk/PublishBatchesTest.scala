@@ -127,7 +127,10 @@ class PublishBatchesTest extends AnyFunSuite with BeforeAndAfterEach {
     val config = sdk.getConfig
     val configured = new SDK(SDKConfig(config.endpoint, "test", "app", "test", publisher = Some(new DefaultContextPublisher(config))))
     try {
-      context = configured.createContextWith(Map("user" -> "1"), ContextData(Nil))
+      context = configured.createContextWith(Map("user" -> "1", "session" -> "2"), ContextData(Nil))
+      (1 to 4501).foreach(i => context.track(s"goal-$i"))
+      publish()
+      assert(requests.map(_.size).toList == List(4500, 1))
       val random = new scala.util.Random(20261230L)
       val accepted = new CopyOnWriteArrayList[String]().asScala
       respond = { _ =>
@@ -151,6 +154,40 @@ class PublishBatchesTest extends AnyFunSuite with BeforeAndAfterEach {
       publish()
       assert(accepted.sorted.toList == (1 to 12).map(i => s"event-$i").sorted.toList)
     } finally configured.close()
+  }
+
+  test("a default publisher subclass receives one full snapshot through its override") {
+    val config = sdk.getConfig
+    val calls = new CopyOnWriteArrayList[Int]().asScala
+    val publisher = new DefaultContextPublisher(config) {
+      override def publish(
+        units: Map[String, String],
+        hashed: Boolean,
+        exposures: List[Exposure],
+        goals: List[Goal],
+        attributes: Option[List[Attribute]]
+      ): scala.concurrent.Future[Unit] = {
+        calls += goals.size
+        scala.concurrent.Future.successful(())
+      }
+    }
+    val configured = new SDK(SDKConfig(config.endpoint, "test", "app", "test", publisher = Some(publisher)))
+    try {
+      context = configured.createContextWith(Map("user" -> "1", "session" -> "2"), ContextData(Nil))
+      (1 to 4501).foreach(i => context.track(s"goal-$i"))
+      publish()
+      assert(calls.toList == List(4501))
+      assert(requests.isEmpty)
+    } finally configured.close()
+  }
+
+  test("resumes batching after separated singleton rejections") {
+    respond = _ => if (requests.last.exists(_.startsWith("bad"))) 413 else 200
+    val tail = (1 to 20).map(i => s"ok-$i").toList
+    (List("bad1", "ok", "bad2", "also-ok") ++ tail).foreach(name => context.track(name))
+    intercept[ServerException](publish())
+    assert(context.pending() == 2)
+    assert(requests.last == tail)
   }
 
   test("accepts exact wire limits including escaped attributes") {
