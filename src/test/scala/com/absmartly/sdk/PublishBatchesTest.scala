@@ -226,6 +226,32 @@ class PublishBatchesTest extends AnyFunSuite with BeforeAndAfterEach {
     assert(requests.last == List("bad exposure", "bad goal"))
   }
 
+  test("retries recovered goals under continuous rejection") {
+    respond = _ => 413
+    context.track("recovering")
+    intercept[ServerException](publish())
+    val accepted = new CopyOnWriteArrayList[String]().asScala
+    respond = _ =>
+      if (requests.last.exists(_.startsWith("bad"))) 413
+      else {
+        accepted ++= requests.last
+        200
+      }
+    for (i <- 0 until 4) {
+      context.track(s"valid$i")
+      context.track(s"bad-a$i")
+      context.track(s"bad-b$i")
+      val attempts = requests.size
+      intercept[ServerException](publish())
+      assert(requests.size - attempts <= 33)
+    }
+    assert(accepted.sorted.toList == List("recovering", "valid0", "valid1", "valid2", "valid3"))
+    assert(context.pending() == 8)
+    respond = _ => 200
+    publish()
+    assert(requests.last.distinct.size == 8)
+  }
+
   test("retries recovered goals behind rejected exposures") {
     respond = _ => 413
     context.track("recovering")
@@ -259,6 +285,24 @@ class PublishBatchesTest extends AnyFunSuite with BeforeAndAfterEach {
     respond = _ => 200
     publish()
     assert(requests.last.sorted == (0 until 4).map(i => s"bad$i").toList)
+  }
+
+  test("reserves recovery attempts before the budget runs out") {
+    respond = _ => 413
+    context.track("recovering")
+    intercept[ServerException](publish())
+    val start = requests.size
+    respond = _ => if (requests.last.size > 1) 413 else 200
+    (0 until 64).foreach(i => context.track(s"g$i"))
+    intercept[ServerException](publish())
+    assert(requests.size - start <= 33)
+    val accepted = requests.drop(start).filter(_.size == 1).flatten.toList
+    assert(accepted.last == "recovering")
+    assert(accepted.size + context.pending() == 65)
+    respond = _ => 200
+    publish()
+    assert((accepted ++ requests.last).distinct.size == 65)
+    assert(accepted.size + requests.last.size == 65)
   }
 
   test("bounds requests when only singletons succeed") {

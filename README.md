@@ -336,7 +336,7 @@ Await.result(publishFuture, 5.seconds)
 
 The default publisher sends the events from each flush in sequential requests. Each request targets at most 9 MiB of UTF-8 JSON and 9,000 messages after multiplying the event count by the number of units. A single event can use up to 10 MiB including the shared attributes and units.
 
-HTTP 413 splits a request. If one event is too large, it stays pending while the publisher tries later events. The next flush tries unsent and new events before previously rejected single events. This can change delivery order. The publisher stops after two consecutive single-event HTTP 413 responses or 32 further batch attempts after the first HTTP 413. The future fails if any event remains undelivered. A later publish retries only unconfirmed events, so an ambiguous network failure can still cause duplicates. Custom publishers continue to receive one snapshot per flush.
+HTTP 413 splits a request. If one event is too large, it stays pending while the publisher tries later events. The next flush tries unsent and new events before previously rejected single events. This can change delivery order. Two consecutive single-event HTTP 413 responses stop work on the current group. The publisher reserves up to two attempts for older rejections and makes at most 32 further batch attempts in total after the first HTTP 413. The future fails if any event remains undelivered. A later publish retries only unconfirmed events, so an ambiguous network failure can still cause duplicates. Custom publishers continue to receive one snapshot per flush.
 
 ### Finalizing
 

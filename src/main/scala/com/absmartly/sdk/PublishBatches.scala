@@ -17,12 +17,12 @@ private[sdk] final class PublishBatches(snapshot: PublishEvent, deferred: Deferr
   private val rejectedExposures = ListBuffer.empty[Exposure]
   private val rejectedGoals = ListBuffer.empty[Goal]
 
-  private var retrying = false
+  private var postponed = Option.empty[DeferredEvents]
 
-  def pendingExposures: List[Exposure] = if (retrying) Nil else exposures
-  def pendingGoals: List[Goal] = if (retrying) Nil else goals
+  def pendingExposures: List[Exposure] = postponed.fold(exposures)(_.exposures)
+  def pendingGoals: List[Goal] = postponed.fold(goals)(_.goals)
   def retry: DeferredEvents = {
-    val remaining = if (retrying) DeferredEvents(exposures, goals) else deferred
+    val remaining = if (postponed.isEmpty) deferred else DeferredEvents(exposures, goals)
     DeferredEvents(remaining.exposures ::: rejectedExposures.toList, remaining.goals ::: rejectedGoals.toList)
   }
 
@@ -65,18 +65,24 @@ private[sdk] final class PublishBatches(snapshot: PublishEvent, deferred: Deferr
       goals = goals.drop(part.goals.size)
     }
 
-    while (exposures.nonEmpty || goals.nonEmpty || (!retrying && deferred.nonEmpty)) {
-      remoteFailure.foreach { error =>
-        if (attemptsLeft == 0) throw error
-        attemptsLeft -= 1
-      }
-      if (exposures.isEmpty && goals.isEmpty) {
+    def hasDeferred = postponed.isEmpty && deferred.nonEmpty
+
+    while (exposures.nonEmpty || goals.nonEmpty || hasDeferred) {
+      val drained = exposures.isEmpty && goals.isEmpty
+      if (hasDeferred && (drained || consecutiveRejections >= 2 || attemptsLeft == 2)) {
+        postponed = Some(DeferredEvents(exposures, goals))
+        if (!drained && firstRejection.isEmpty) firstRejection = remoteFailure
+        consecutiveRejections = 0
+        if (attemptsLeft == 2) remoteLimit = 1
         exposures = deferred.exposures
         goals = deferred.goals
-        retrying = true
+      }
+      remoteFailure.foreach { error =>
+        if (attemptsLeft == 0 || consecutiveRejections >= 2) throw error
+        attemptsLeft -= 1
       }
       val part =
-        if (retrying && consecutiveRejections != 0 && goals.nonEmpty) snapshot.copy(exposures = Nil, goals = goals.take(1))
+        if (consecutiveRejections != 0 && goals.nonEmpty) snapshot.copy(exposures = Nil, goals = goals.take(1))
         else batch(remoteLimit, envelopeSize)
       val width = part.exposures.size + part.goals.size
       val body = Http.encode(part)
@@ -98,7 +104,6 @@ private[sdk] final class PublishBatches(snapshot: PublishEvent, deferred: Deferr
             else {
               reject(part, error)
               consecutiveRejections += 1
-              if (consecutiveRejections >= 2) throw error
               remoteLimit = 1
             }
         }
