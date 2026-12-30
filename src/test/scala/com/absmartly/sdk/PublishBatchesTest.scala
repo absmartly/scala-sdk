@@ -1,0 +1,155 @@
+package com.absmartly.sdk
+
+import com.sun.net.httpserver.{HttpExchange, HttpServer}
+import io.circe.Json
+import io.circe.parser.parse
+import org.scalatest.BeforeAndAfterEach
+import org.scalatest.funsuite.AnyFunSuite
+
+import java.net.InetSocketAddress
+import java.nio.charset.StandardCharsets.UTF_8
+import java.util.concurrent.CopyOnWriteArrayList
+import scala.concurrent.Await
+import scala.concurrent.ExecutionContext.Implicits.global
+import scala.concurrent.duration._
+import scala.jdk.CollectionConverters._
+
+class PublishBatchesTest extends AnyFunSuite with BeforeAndAfterEach {
+  private var server: HttpServer = _
+  private var sdk: SDK = _
+  private var context: Context = _
+  private val requests = new CopyOnWriteArrayList[List[String]]().asScala
+  private val sizes = new CopyOnWriteArrayList[Int]().asScala
+  @volatile private var respond: Int => Int = _ => 200
+
+  override def beforeEach(): Unit = {
+    requests.clear()
+    sizes.clear()
+    respond = _ => 200
+    server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0)
+    server.createContext(
+      "/context",
+      (exchange: HttpExchange) => {
+        val bytes = exchange.getRequestBody.readAllBytes()
+        val json = parse(new String(bytes, UTF_8)).toOption.get
+        sizes += bytes.length
+        requests += List("exposures", "goals").flatMap(key => json.hcursor.get[List[Json]](key).toOption.get.map(_.hcursor.get[String]("name").toOption.get))
+        val status = if (bytes.length > 10 * 1024 * 1024) 413 else respond(requests.size)
+        val body = if (status == 413) "<html>too large</html>" else "{}"
+        exchange.sendResponseHeaders(status, body.length.toLong)
+        exchange.getResponseBody.write(body.getBytes(UTF_8))
+        exchange.close()
+      }
+    )
+    server.start()
+    sdk = SDK.create(s"http://127.0.0.1:${server.getAddress.getPort}", "test", "app", "test")
+    context = sdk.createContextWith(Map("user" -> "1", "session" -> "2"), ContextData(Nil))
+  }
+
+  override def afterEach(): Unit = {
+    server.stop(0)
+    sdk.close()
+  }
+
+  private def publish(): Unit = Await.result(context.publish(), 20.seconds)
+
+  test("drains retained UTF-8 goals after an outage") {
+    respond = n => if (n <= 2) 401 else 200
+    val payload = Some(Map("text" -> Json.fromString("界" * 1200000)))
+    for (i <- 1 to 2) {
+      context.track(s"g$i", payload)
+      intercept[AuthenticationException](publish())
+      assert(context.pending() == i)
+    }
+    context.track("g3", payload)
+    context.track("g4", payload)
+    publish()
+    assert(requests.drop(2).toList == List(List("g1", "g2"), List("g3", "g4")))
+    assert(sizes.forall(_ <= 9 * 1024 * 1024))
+    assert(context.pending() == 0)
+  }
+
+  test("counts unit fanout and exposures") {
+    context.treatment("exposure")
+    (0 until 4500).foreach(i => context.track(s"g$i"))
+    publish()
+    assert(requests.map(_.size).toList == List(4500, 1))
+    assert(requests.head.head == "exposure")
+    assert(requests.last == List("g4499"))
+  }
+
+  test("splits on 413 and restores only unconfirmed events before concurrent tracking") {
+    respond = {
+      case 1 => 413
+      case 3 =>
+        context.track("new")
+        401
+      case _ => 200
+    }
+    context.treatment("exposure")
+    List("a", "b", "c").foreach(name => context.track(name))
+    intercept[AuthenticationException](publish())
+    assert(context.pending() == 3)
+    publish()
+    assert(requests.toList == List(List("exposure", "a", "b", "c"), List("exposure", "a"), List("b", "c"), List("b", "c", "new")))
+    assert(context.pending() == 0)
+  }
+
+  test("retains a rejected singleton and still delivers valid events") {
+    respond = n => if (n <= 2) 413 else 200
+    context.track("bad")
+    context.track("ok")
+    assert(intercept[ServerException](publish()).statusCode == 413)
+    assert(context.pending() == 1)
+    publish()
+    assert(requests.toList == List(List("bad", "ok"), List("bad"), List("ok"), List("bad")))
+  }
+
+  test("stops after two consecutive remote singleton rejections") {
+    respond = _ => 413
+    (0 until 8).foreach(i => context.track(s"g$i"))
+    assert(intercept[ServerException](publish()).statusCode == 413)
+    assert(requests.map(_.size).toList == List(8, 4, 2, 1, 1))
+    assert(context.pending() == 8)
+  }
+
+  test("skips local oversize and allows a single event between nine and ten MiB") {
+    context.track("bad", Some(Map("text" -> Json.fromString("x" * (10 * 1024 * 1024)))))
+    context.track("large", Some(Map("text" -> Json.fromString("x" * (9 * 1024 * 1024)))))
+    context.track("ok")
+    intercept[ValidationException](publish())
+    assert(requests.toList == List(List("large"), List("ok")))
+    assert(sizes.head > 9 * 1024 * 1024 && sizes.head <= 10 * 1024 * 1024)
+    assert(context.pending() == 1)
+  }
+
+  test("the configured default publisher conserves events across seeded failures") {
+    val config = sdk.getConfig
+    val configured = new SDK(config.copy(publisher = Some(new DefaultContextPublisher(config))))
+    try {
+      context = configured.createContextWith(Map("user" -> "1"), ContextData(Nil))
+      val random = new scala.util.Random(20261230L)
+      val accepted = new CopyOnWriteArrayList[String]().asScala
+      respond = { _ =>
+        val status = List(413, 401, 200)(random.nextInt(3))
+        if (status == 200) accepted ++= requests.last
+        status
+      }
+      for (i <- 1 to 12) {
+        context.track(s"event-$i")
+        try publish()
+        catch {
+          case _: AuthenticationException => ()
+          case error: ServerException if error.statusCode == 413 => ()
+        }
+        assert(accepted.size + context.pending() == i)
+      }
+      respond = { _ =>
+        accepted ++= requests.last
+        200
+      }
+      publish()
+      assert(accepted.sorted.toList == (1 to 12).map(i => s"event-$i").sorted.toList)
+    } finally configured.close()
+  }
+}

@@ -1,0 +1,85 @@
+package com.absmartly.sdk
+
+import io.circe.syntax._
+import java.nio.charset.StandardCharsets.UTF_8
+import scala.collection.mutable.ListBuffer
+
+private[sdk] final class PublishBatches(snapshot: PublishEvent, delivered: PublishEvent => Unit) {
+  private val target = 9 * 1024 * 1024
+  private val limit = 10 * 1024 * 1024
+  private val maxCount = math.max(1, 9000 / math.max(1, snapshot.units.size))
+  private var exposures = snapshot.exposures
+  private var goals = snapshot.goals
+  private val rejectedExposures = ListBuffer.empty[Exposure]
+  private val rejectedGoals = ListBuffer.empty[Goal]
+
+  def pendingExposures: List[Exposure] = rejectedExposures.toList ::: exposures
+  def pendingGoals: List[Goal] = rejectedGoals.toList ::: goals
+
+  private def batch(maxWidth: Int, envelopeSize: Int): PublishEvent = {
+    var remaining = target - envelopeSize
+    var count = 0
+
+    def fits(bytes: Int, comma: Boolean): Boolean = {
+      remaining -= bytes
+      if (comma) remaining -= 1
+      if (remaining < 0 && count > 0) false
+      else {
+        count += 1
+        true
+      }
+    }
+
+    val selectedExposures = exposures.takeWhile(e => count < maxWidth && fits(e.asJson.noSpaces.getBytes(UTF_8).length, count > 0))
+    val exposureCount = count
+    val selectedGoals =
+      if (exposures.drop(exposureCount).nonEmpty) Nil
+      else goals.takeWhile(g => count < maxWidth && fits(g.asJson.noSpaces.getBytes(UTF_8).length, count > exposureCount))
+    snapshot.copy(exposures = selectedExposures, goals = selectedGoals)
+  }
+
+  def run(send: Array[Byte] => Unit): Unit = {
+    val envelopeSize = Http.encode(snapshot.copy(exposures = Nil, goals = Nil)).length
+    if (envelopeSize >= limit) throw ValidationException("Publish metadata exceeds the collector body limit")
+    var remoteLimit = maxCount
+    var consecutiveRejections = 0
+    var firstRejection = Option.empty[Throwable]
+
+    def reject(part: PublishEvent, error: Throwable): Unit = {
+      if (firstRejection.isEmpty) firstRejection = Some(error)
+      rejectedExposures ++= part.exposures
+      rejectedGoals ++= part.goals
+      exposures = exposures.drop(part.exposures.size)
+      goals = goals.drop(part.goals.size)
+    }
+
+    while (exposures.nonEmpty || goals.nonEmpty) {
+      val part = batch(remoteLimit, envelopeSize)
+      val width = part.exposures.size + part.goals.size
+      val body = Http.encode(part)
+      if (width == 1 && body.length > limit) {
+        reject(part, ValidationException("Publish request exceeds the collector body limit"))
+      } else {
+        require(width == 1 || body.length <= target)
+        try {
+          send(body)
+          exposures = exposures.drop(part.exposures.size)
+          goals = goals.drop(part.goals.size)
+          if (consecutiveRejections > 0) remoteLimit = maxCount
+          consecutiveRejections = 0
+          delivered(part)
+        } catch {
+          case error: ServerException if error.statusCode == 413 =>
+            if (width > 1) remoteLimit = width / 2
+            else {
+              reject(part, error)
+              consecutiveRejections += 1
+              if (consecutiveRejections >= 2) throw error
+              remoteLimit = 1
+            }
+        }
+      }
+    }
+    firstRejection.foreach(error => throw error)
+  }
+}

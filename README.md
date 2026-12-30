@@ -334,6 +334,10 @@ val publishFuture = context.publish()
 Await.result(publishFuture, 5.seconds)
 ```
 
+The default publisher sends the events from each flush in sequential requests. Each request targets at most 9 MiB of UTF-8 JSON and 9,000 messages after multiplying the event count by the number of units. A single event can use up to 10 MiB including the shared attributes and units.
+
+HTTP 413 splits a request. If one event is too large, it stays pending while the publisher tries later events. Two consecutive single-event HTTP 413 responses stop the flush. The future fails if any event remains undelivered. A later publish retries only unconfirmed events, so an ambiguous network failure can still cause duplicates. Custom publishers continue to receive one snapshot per flush.
+
 ### Finalizing
 
 The `finalizeContext()` method will ensure all events have been published to the ABsmartly collector, like `publish()`, and will also "seal" the context, preventing any further events from being tracked. Overrides and custom assignments (single and bulk setters) remain allowed after finalization; treatment and variable reads still throw.
@@ -401,7 +405,7 @@ val sdk = SDK.create(
 | `error`    | Data load, refresh or publish fails          | `{"message": ...}`                   |
 | `ready`    | Context turns ready                          | ContextData used to initialize       |
 | `refresh`  | `refresh()` method succeeds                  | ContextData used to refresh          |
-| `publish`  | `publish()` method succeeds                  | PublishEvent sent to collector       |
+| `publish`  | The collector accepts a batch                | PublishEvent sent to collector       |
 | `exposure` | `treatment()` succeeds on first exposure     | Exposure enqueued for publishing     |
 | `goal`     | `track()` method succeeds                    | Goal enqueued for publishing         |
 | `finalize` | `finalizeContext()` succeeds the first time  | null                                 |

@@ -8,6 +8,9 @@ class DefaultContextPublisher(config: SDKConfig)(implicit ec: ExecutionContext) 
   private val backend = HttpURLConnectionBackend()
   private val logger = Logger.safe
 
+  private[sdk] def publishBatches(batches: PublishBatches): Future[Unit] =
+    Future(blocking(batches.run(body => Http.send(backend, config, body))))
+
   def publish(
     units: Map[String, String],
     hashed: Boolean,
