@@ -200,8 +200,13 @@ class PublishBatchesTest extends AnyFunSuite with BeforeAndAfterEach {
     for (pair <- List(true, false)) {
       val limit = (if (pair) 9 else 10) * 1024 * 1024
       send(0, pair)
-      send(limit - sizes.last, pair)
+      val padding = limit - sizes.last
+      send(padding, pair)
       assert(sizes.last == limit)
+      if (pair) {
+        send(padding + 1, pair)
+        assert(requests.takeRight(2).toList == List(List("x"), List("y")))
+      }
     }
   }
 
@@ -219,6 +224,21 @@ class PublishBatchesTest extends AnyFunSuite with BeforeAndAfterEach {
     respond = _ => 200
     publish()
     assert(requests.last == List("bad exposure", "bad goal"))
+  }
+
+  test("retries recovered goals behind rejected exposures") {
+    respond = _ => 413
+    context.track("recovering")
+    intercept[ServerException](publish())
+    context.treatment("blocked1")
+    context.treatment("blocked2")
+    intercept[ServerException](publish())
+    assert(context.pending() == 3)
+    val attempts = requests.size
+    respond = _ => if (requests.last == List("recovering")) 200 else 413
+    intercept[ServerException](publish())
+    assert(context.pending() == 2)
+    assert(requests.drop(attempts).contains(List("recovering")))
   }
 
   test("keeps unattempted retries behind fresh events") {

@@ -75,7 +75,9 @@ private[sdk] final class PublishBatches(snapshot: PublishEvent, deferred: Deferr
         goals = deferred.goals
         retrying = true
       }
-      val part = batch(remoteLimit, envelopeSize)
+      val part =
+        if (retrying && consecutiveRejections != 0 && goals.nonEmpty) snapshot.copy(exposures = Nil, goals = goals.take(1))
+        else batch(remoteLimit, envelopeSize)
       val width = part.exposures.size + part.goals.size
       val body = Http.encode(part)
       if (width == 1 && body.length > limit) {
