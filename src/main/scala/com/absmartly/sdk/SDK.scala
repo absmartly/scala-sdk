@@ -77,6 +77,9 @@ class SDK(config: SDKConfig)(implicit ec: ExecutionContext) {
     new Context(this, data, units, options, config.eventLogger)
   }
 
+  private[sdk] def publishBatches(batches: PublishBatches): Future[Unit] =
+    Future(blocking(batches.run(body => Http.send(backend, config, body))))
+
   /**
    * Publish events to the collector
    */
@@ -235,23 +238,20 @@ private[sdk] object Http {
     goals: List[Goal],
     attributes: Option[List[Attribute]]
   ): Unit = {
+    val unitList = units.map { case (unitType, uid) => PublishUnit(unitType, uid) }.toList
+    val event = PublishEvent(hashed, System.currentTimeMillis(), unitList, exposures, goals, attributes.filter(_.nonEmpty))
+    send(backend, config, encode(event))
+  }
+
+  def encode(event: PublishEvent): Array[Byte] = {
     import io.circe.syntax._
-    import PublishEvent.attributeEncoder
+    val json = event.asJson
+    val body = if (event.attributes.isDefined) json else json.mapObject(_.remove("attributes"))
+    body.noSpaces.getBytes(java.nio.charset.StandardCharsets.UTF_8)
+  }
+
+  def send(backend: SttpBackend[Identity, Any], config: SDKConfig, body: Array[Byte]): Unit = {
     val logger = Logger.safe
-
-    val baseFields = Map(
-      "units" -> units.map { case (unitType, uid) => PublishUnit(unitType, uid) }.toList.asJson,
-      "hashed" -> hashed.asJson,
-      "exposures" -> exposures.asJson,
-      "goals" -> goals.asJson,
-      "publishedAt" -> System.currentTimeMillis().asJson
-    )
-    val fields = attributes match {
-      case Some(attrs) if attrs.nonEmpty => baseFields + ("attributes" -> attrs.asJson)
-      case _ => baseFields
-    }
-    val body = fields.asJson.noSpaces
-
     withRetries(config.retries, config.timeout) { () =>
       try {
         val request = basicRequest

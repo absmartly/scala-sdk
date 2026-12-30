@@ -48,6 +48,7 @@ class Context(
   // Event queues
   private val _exposures: mutable.ListBuffer[Exposure] = mutable.ListBuffer()
   private val _goals: mutable.ListBuffer[Goal] = mutable.ListBuffer()
+  private var _deferred = DeferredEvents()
 
   private val _assignments: mutable.Map[String, Context.Cached] = mutable.Map()
 
@@ -116,7 +117,7 @@ class Context(
   def readyError(): Option[Throwable] = _failedError
 
   def pending(): Int = lock.synchronized {
-    _exposures.length + _goals.length
+    _exposures.length + _goals.length + _deferred.exposures.length + _deferred.goals.length
   }
 
   def data(): ContextData = lock.synchronized {
@@ -409,66 +410,60 @@ class Context(
 
   private def _flush(checkAdmission: Boolean = false): Future[Unit] = {
     val done = scala.concurrent.Promise[Unit]()
-    val (hashedUnits, exposures, goals, attributes) = lock.synchronized {
+    val (hashedUnits, exposures, goals, attributes, deferred) = lock.synchronized {
       if (checkAdmission) checkReady(expectNotFinalized = true)
       val e = _exposures.toList
       val g = _goals.toList
-      if (e.nonEmpty || g.nonEmpty) {
+      val retry = _deferred
+      if (e.nonEmpty || g.nonEmpty || retry.nonEmpty) {
+        _deferred = DeferredEvents()
         _exposures.clear()
         _goals.clear()
         _inflight += done.future
       }
-      (_getHashedUnits(), e, g, _attributes.toList)
+      (_getHashedUnits(), e, g, _attributes.toList, retry)
     }
 
-    if (exposures.isEmpty && goals.isEmpty) {
+    if (exposures.isEmpty && goals.isEmpty && !deferred.nonEmpty) {
       logger.debug("No events to publish")
       Future.successful(())
     } else {
       logger.debug(s"Publishing ${exposures.length} exposures, ${goals.length} goals")
 
-      val (publishEventJson, publishFuture) =
+      val unitsList = hashedUnits.map { case (unitType, hashedUid) => PublishUnit(unitType, hashedUid) }.toList
+      val attrOpt = Option(attributes).filter(_.nonEmpty)
+      val event = PublishEvent(true, System.currentTimeMillis(), unitsList, exposures, goals, attrOpt)
+      val batches = new PublishBatches(event, deferred, part => safeLog("publish", part.asJson))
+
+      def custom(sent: => Future[Unit]): Future[Unit] = {
+        val eventJson = event.asJson
+        val delivery = sent
+        if (delivery == null) Future.failed(new IllegalStateException("ContextPublisher returned a null Future"))
+        else delivery.map(_ => safeLog("publish", eventJson))
+      }
+
+      val publishFuture =
         try {
-          val unitsList = hashedUnits.map { case (unitType, hashedUid) =>
-            PublishUnit(unitType, hashedUid)
-          }.toList
-
-          val publishEvent = PublishEvent(
-            hashed = true,
-            publishedAt = System.currentTimeMillis(),
-            units = unitsList,
-            exposures = exposures,
-            goals = goals,
-            attributes = if (attributes.nonEmpty) Some(attributes) else None
-          )
-          val eventJson = publishEvent.asJson
-
-          val attrOpt = if (attributes.nonEmpty) Some(attributes) else None
-          val sent = sdk.getConfig.publisher match {
-            case Some(publisher) => publisher.publish(hashedUnits, true, exposures, goals, attrOpt)
-            case None => sdk.publish(hashedUnits, true, exposures, goals, attrOpt)
+          sdk.getConfig.publisher match {
+            case Some(p: DefaultContextPublisher) if p.getClass == classOf[DefaultContextPublisher] => p.publishBatches(batches)
+            case Some(p) => custom(p.publish(hashedUnits, true, exposures, goals, attrOpt))
+            case None if sdk.getClass == classOf[SDK] => sdk.publishBatches(batches)
+            case None => custom(sdk.publish(hashedUnits, true, exposures, goals, attrOpt))
           }
-          // A publisher returning null must not strand the drained batch in flight.
-          val delivery =
-            if (sent == null) Future.failed(new IllegalStateException("ContextPublisher returned a null Future"))
-            else sent
-          (eventJson, delivery)
         } catch {
-          case scala.util.control.NonFatal(e) => (Json.Null, Future.failed(e))
+          case scala.util.control.NonFatal(e) => Future.failed(e)
         }
 
       publishFuture.onComplete { result =>
-        result match {
-          case scala.util.Failure(ex) =>
-            lock.synchronized {
-              _exposures.prependAll(exposures)
-              _goals.prependAll(goals)
-            }
-            logger.error(s"Publish failed: ${ex.getMessage}", ex)
-            safeLog("error", Context.errorJson(ex))
-          case _ =>
-            // Like the JS SDK, the "publish" event reports a delivered batch only.
-            safeLog("publish", publishEventJson)
+        result.failed.foreach { ex =>
+          lock.synchronized {
+            _exposures.prependAll(batches.pendingExposures)
+            _goals.prependAll(batches.pendingGoals)
+            val retry = batches.retry
+            _deferred = DeferredEvents(retry.exposures ::: _deferred.exposures, retry.goals ::: _deferred.goals)
+          }
+          logger.error(s"Publish failed: ${ex.getMessage}", ex)
+          safeLog("error", Context.errorJson(ex))
         }
         lock.synchronized { _inflight -= done.future }
         done.complete(result.map(_ => ()))
