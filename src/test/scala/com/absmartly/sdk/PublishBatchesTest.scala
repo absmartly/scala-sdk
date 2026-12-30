@@ -287,6 +287,42 @@ class PublishBatchesTest extends AnyFunSuite with BeforeAndAfterEach {
     assert(requests.last.sorted == (0 until 4).map(i => s"bad$i").toList)
   }
 
+  test("delivers new goals between rejected exposures") {
+    respond = _ => if (requests.last.exists(_.startsWith("bad"))) 413 else 200
+    context.treatment("bad1")
+    context.treatment("bad2")
+    context.track("valid")
+    intercept[ServerException](publish())
+    assert(requests.contains(List("valid")))
+    assert(context.pending() == 2)
+  }
+
+  test("reaches individual retries when splitting nearly exhausts the budget") {
+    respond = _ => 413
+    for (i <- 0 until 4) {
+      context.track(s"old-a$i")
+      context.track(s"old-b$i")
+      intercept[ServerException](publish())
+    }
+    val start = requests.size
+    val accepted = new CopyOnWriteArrayList[String]().asScala
+    respond = _ => {
+      val batch = requests.last
+      if (batch.exists(_.startsWith("bad")) || (batch.size > 1 && batch.head.startsWith("old"))) 413
+      else {
+        accepted ++= batch
+        200
+      }
+    }
+    for (i <- 0 until 27) {
+      context.track(if (Set(2, 6, 8, 22).contains(i)) s"bad$i" else s"valid$i")
+    }
+    intercept[ServerException](publish())
+    assert(requests.size - start <= 33)
+    assert(accepted.exists(_.startsWith("old")))
+    assert(accepted.size + context.pending() == 35)
+  }
+
   test("reserves recovery attempts before the budget runs out") {
     respond = _ => 413
     context.track("recovering")

@@ -73,10 +73,10 @@ private[sdk] final class PublishBatches(snapshot: PublishEvent, deferred: Deferr
         postponed = Some(DeferredEvents(exposures, goals))
         if (!drained && firstRejection.isEmpty) firstRejection = remoteFailure
         consecutiveRejections = 0
-        if (attemptsLeft == 2) remoteLimit = 1
         exposures = deferred.exposures
         goals = deferred.goals
       }
+      if (postponed.isDefined && attemptsLeft <= 2) remoteLimit = 1
       remoteFailure.foreach { error =>
         if (attemptsLeft == 0 || consecutiveRejections >= 2) throw error
         attemptsLeft -= 1
