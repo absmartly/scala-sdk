@@ -17,11 +17,14 @@ private[sdk] final class PublishBatches(snapshot: PublishEvent, deferred: Deferr
   private val rejectedExposures = ListBuffer.empty[Exposure]
   private val rejectedGoals = ListBuffer.empty[Goal]
 
-  private var previous = deferred
+  private var retrying = false
 
-  def pendingExposures: List[Exposure] = exposures
-  def pendingGoals: List[Goal] = goals
-  def retry: DeferredEvents = DeferredEvents(previous.exposures ::: rejectedExposures.toList, previous.goals ::: rejectedGoals.toList)
+  def pendingExposures: List[Exposure] = if (retrying) Nil else exposures
+  def pendingGoals: List[Goal] = if (retrying) Nil else goals
+  def retry: DeferredEvents = {
+    val remaining = if (retrying) DeferredEvents(exposures, goals) else deferred
+    DeferredEvents(remaining.exposures ::: rejectedExposures.toList, remaining.goals ::: rejectedGoals.toList)
+  }
 
   private def batch(maxWidth: Int, envelopeSize: Int): PublishEvent = {
     var remaining = target - envelopeSize
@@ -62,15 +65,15 @@ private[sdk] final class PublishBatches(snapshot: PublishEvent, deferred: Deferr
       goals = goals.drop(part.goals.size)
     }
 
-    while (exposures.nonEmpty || goals.nonEmpty || previous.nonEmpty) {
+    while (exposures.nonEmpty || goals.nonEmpty || (!retrying && deferred.nonEmpty)) {
       remoteFailure.foreach { error =>
         if (attemptsLeft == 0) throw error
         attemptsLeft -= 1
       }
       if (exposures.isEmpty && goals.isEmpty) {
-        exposures = previous.exposures
-        goals = previous.goals
-        previous = DeferredEvents()
+        exposures = deferred.exposures
+        goals = deferred.goals
+        retrying = true
       }
       val part = batch(remoteLimit, envelopeSize)
       val width = part.exposures.size + part.goals.size

@@ -184,6 +184,26 @@ class PublishBatchesTest extends AnyFunSuite with BeforeAndAfterEach {
     assert(requests.last == List("bad exposure", "bad goal"))
   }
 
+  test("keeps unattempted retries behind fresh events") {
+    respond = _ => if (requests.last.exists(_.startsWith("bad"))) 413 else 200
+    for (i <- 0 until 4) {
+      context.track(s"bad$i")
+      context.track(s"ok$i")
+    }
+    for (_ <- 1 to 2) {
+      intercept[ServerException](publish())
+      assert(context.pending() == 4)
+    }
+    val attempts = requests.size
+    context.track("fresh")
+    intercept[ServerException](publish())
+    assert(requests(attempts) == List("fresh"))
+    assert(context.pending() == 4)
+    respond = _ => 200
+    publish()
+    assert(requests.last.sorted == (0 until 4).map(i => s"bad$i").toList)
+  }
+
   test("bounds requests when only singletons succeed") {
     respond = _ => if (requests.last.size > 1) 413 else 200
     val names = (1 to 64).map(i => s"g$i").toList
