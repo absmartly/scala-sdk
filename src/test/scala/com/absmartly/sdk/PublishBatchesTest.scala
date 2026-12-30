@@ -125,7 +125,7 @@ class PublishBatchesTest extends AnyFunSuite with BeforeAndAfterEach {
 
   test("the configured default publisher conserves events across seeded failures") {
     val config = sdk.getConfig
-    val configured = new SDK(config.copy(publisher = Some(new DefaultContextPublisher(config))))
+    val configured = new SDK(SDKConfig(config.endpoint, "test", "app", "test", publisher = Some(new DefaultContextPublisher(config))))
     try {
       context = configured.createContextWith(Map("user" -> "1"), ContextData(Nil))
       val random = new scala.util.Random(20261230L)
@@ -151,5 +151,20 @@ class PublishBatchesTest extends AnyFunSuite with BeforeAndAfterEach {
       publish()
       assert(accepted.sorted.toList == (1 to 12).map(i => s"event-$i").sorted.toList)
     } finally configured.close()
+  }
+
+  test("accepts exact wire limits including escaped attributes") {
+    context.setAttribute("quote", Json.fromString("界\""))
+    def send(padding: Int, pair: Boolean): Unit = {
+      context.track("x", Some(Map("text" -> Json.fromString("z" * padding))))
+      if (pair) context.track("y")
+      publish()
+    }
+    for (pair <- List(true, false)) {
+      val limit = (if (pair) 9 else 10) * 1024 * 1024
+      send(0, pair)
+      send(limit - sizes.last, pair)
+      assert(sizes.last == limit)
+    }
   }
 }
