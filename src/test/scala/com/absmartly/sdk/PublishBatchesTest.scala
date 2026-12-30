@@ -20,11 +20,13 @@ class PublishBatchesTest extends AnyFunSuite with BeforeAndAfterEach {
   private var context: Context = _
   private val requests = new CopyOnWriteArrayList[List[String]]().asScala
   private val sizes = new CopyOnWriteArrayList[Int]().asScala
+  private val attributes = new CopyOnWriteArrayList[List[Json]]().asScala
   @volatile private var respond: Int => Int = _ => 200
 
   override def beforeEach(): Unit = {
     requests.clear()
     sizes.clear()
+    attributes.clear()
     respond = _ => 200
     server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0)
     server.createContext(
@@ -33,6 +35,7 @@ class PublishBatchesTest extends AnyFunSuite with BeforeAndAfterEach {
         val bytes = exchange.getRequestBody.readAllBytes()
         val json = parse(new String(bytes, UTF_8)).toOption.get
         sizes += bytes.length
+        attributes += json.hcursor.get[List[Json]]("attributes").getOrElse(Nil)
         requests += List("exposures", "goals").flatMap(key => json.hcursor.get[List[Json]](key).toOption.get.map(_.hcursor.get[String]("name").toOption.get))
         val status = if (bytes.length > 10 * 1024 * 1024) 413 else respond(requests.size)
         val body = if (status == 413) "<html>too large</html>" else "{}"
@@ -76,6 +79,10 @@ class PublishBatchesTest extends AnyFunSuite with BeforeAndAfterEach {
     assert(requests.map(_.size).toList == List(4500, 1))
     assert(requests.head.head == "exposure")
     assert(requests.last == List("g4499"))
+    context = sdk.createContextWith(Map("user" -> "1", "session" -> "2", "device" -> "3"), ContextData(Nil))
+    (0 until 4501).foreach(i => context.track(s"g$i"))
+    publish()
+    assert(requests.drop(2).map(_.size).toList == List(3000, 1501))
   }
 
   test("splits on 413 and restores only unconfirmed events before concurrent tracking") {
@@ -262,6 +269,13 @@ class PublishBatchesTest extends AnyFunSuite with BeforeAndAfterEach {
         send(padding + 1, pair)
         assert(requests.takeRight(2).toList == List(List("x"), List("y")))
       }
+    }
+    assert(attributes.size == requests.size)
+    attributes.foreach { batch =>
+      assert(batch.exists { attr =>
+        attr.hcursor.get[String]("name").contains("quote") &&
+        attr.hcursor.get[String]("value").contains("界\"")
+      })
     }
   }
 
