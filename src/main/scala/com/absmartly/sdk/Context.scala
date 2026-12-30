@@ -48,6 +48,7 @@ class Context(
   // Event queues
   private val _exposures: mutable.ListBuffer[Exposure] = mutable.ListBuffer()
   private val _goals: mutable.ListBuffer[Goal] = mutable.ListBuffer()
+  private var _deferred = DeferredEvents()
 
   private val _assignments: mutable.Map[String, Context.Cached] = mutable.Map()
 
@@ -116,7 +117,7 @@ class Context(
   def readyError(): Option[Throwable] = _failedError
 
   def pending(): Int = lock.synchronized {
-    _exposures.length + _goals.length
+    _exposures.length + _goals.length + _deferred.exposures.length + _deferred.goals.length
   }
 
   def data(): ContextData = lock.synchronized {
@@ -409,19 +410,21 @@ class Context(
 
   private def _flush(checkAdmission: Boolean = false): Future[Unit] = {
     val done = scala.concurrent.Promise[Unit]()
-    val (hashedUnits, exposures, goals, attributes) = lock.synchronized {
+    val (hashedUnits, exposures, goals, attributes, deferred) = lock.synchronized {
       if (checkAdmission) checkReady(expectNotFinalized = true)
       val e = _exposures.toList
       val g = _goals.toList
-      if (e.nonEmpty || g.nonEmpty) {
+      val retry = _deferred
+      if (e.nonEmpty || g.nonEmpty || retry.nonEmpty) {
+        _deferred = DeferredEvents()
         _exposures.clear()
         _goals.clear()
         _inflight += done.future
       }
-      (_getHashedUnits(), e, g, _attributes.toList)
+      (_getHashedUnits(), e, g, _attributes.toList, retry)
     }
 
-    if (exposures.isEmpty && goals.isEmpty) {
+    if (exposures.isEmpty && goals.isEmpty && !deferred.nonEmpty) {
       logger.debug("No events to publish")
       Future.successful(())
     } else {
@@ -430,7 +433,7 @@ class Context(
       val unitsList = hashedUnits.map { case (unitType, hashedUid) => PublishUnit(unitType, hashedUid) }.toList
       val attrOpt = Option(attributes).filter(_.nonEmpty)
       val event = PublishEvent(true, System.currentTimeMillis(), unitsList, exposures, goals, attrOpt)
-      val batches = new PublishBatches(event, part => safeLog("publish", part.asJson))
+      val batches = new PublishBatches(event, deferred, part => safeLog("publish", part.asJson))
 
       def custom(sent: => Future[Unit]): Future[Unit] = {
         val eventJson = event.asJson
@@ -456,6 +459,8 @@ class Context(
           lock.synchronized {
             _exposures.prependAll(batches.pendingExposures)
             _goals.prependAll(batches.pendingGoals)
+            val retry = batches.retry
+            _deferred = DeferredEvents(retry.exposures ::: _deferred.exposures, retry.goals ::: _deferred.goals)
           }
           logger.error(s"Publish failed: ${ex.getMessage}", ex)
           safeLog("error", Context.errorJson(ex))

@@ -4,7 +4,11 @@ import io.circe.syntax._
 import java.nio.charset.StandardCharsets.UTF_8
 import scala.collection.mutable.ListBuffer
 
-private[sdk] final class PublishBatches(snapshot: PublishEvent, delivered: PublishEvent => Unit) {
+private[sdk] final case class DeferredEvents(exposures: List[Exposure] = Nil, goals: List[Goal] = Nil) {
+  def nonEmpty: Boolean = exposures.nonEmpty || goals.nonEmpty
+}
+
+private[sdk] final class PublishBatches(snapshot: PublishEvent, deferred: DeferredEvents, delivered: PublishEvent => Unit) {
   private val target = 9 * 1024 * 1024
   private val limit = 10 * 1024 * 1024
   private val maxCount = math.max(1, 9000 / math.max(1, snapshot.units.size))
@@ -13,8 +17,11 @@ private[sdk] final class PublishBatches(snapshot: PublishEvent, delivered: Publi
   private val rejectedExposures = ListBuffer.empty[Exposure]
   private val rejectedGoals = ListBuffer.empty[Goal]
 
-  def pendingExposures: List[Exposure] = rejectedExposures.toList ::: exposures
-  def pendingGoals: List[Goal] = rejectedGoals.toList ::: goals
+  private var previous = deferred
+
+  def pendingExposures: List[Exposure] = exposures
+  def pendingGoals: List[Goal] = goals
+  def retry: DeferredEvents = DeferredEvents(previous.exposures ::: rejectedExposures.toList, previous.goals ::: rejectedGoals.toList)
 
   private def batch(maxWidth: Int, envelopeSize: Int): PublishEvent = {
     var remaining = target - envelopeSize
@@ -44,6 +51,8 @@ private[sdk] final class PublishBatches(snapshot: PublishEvent, delivered: Publi
     var remoteLimit = maxCount
     var consecutiveRejections = 0
     var firstRejection = Option.empty[Throwable]
+    var remoteFailure = Option.empty[ServerException]
+    var attemptsLeft = 32
 
     def reject(part: PublishEvent, error: Throwable): Unit = {
       if (firstRejection.isEmpty) firstRejection = Some(error)
@@ -53,7 +62,16 @@ private[sdk] final class PublishBatches(snapshot: PublishEvent, delivered: Publi
       goals = goals.drop(part.goals.size)
     }
 
-    while (exposures.nonEmpty || goals.nonEmpty) {
+    while (exposures.nonEmpty || goals.nonEmpty || previous.nonEmpty) {
+      remoteFailure.foreach { error =>
+        if (attemptsLeft == 0) throw error
+        attemptsLeft -= 1
+      }
+      if (exposures.isEmpty && goals.isEmpty) {
+        exposures = previous.exposures
+        goals = previous.goals
+        previous = DeferredEvents()
+      }
       val part = batch(remoteLimit, envelopeSize)
       val width = part.exposures.size + part.goals.size
       val body = Http.encode(part)
@@ -70,6 +88,7 @@ private[sdk] final class PublishBatches(snapshot: PublishEvent, delivered: Publi
           delivered(part)
         } catch {
           case error: ServerException if error.statusCode == 413 =>
+            remoteFailure = Some(error)
             if (width > 1) remoteLimit = width / 2
             else {
               reject(part, error)
